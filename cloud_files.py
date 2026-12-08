@@ -109,6 +109,35 @@ class CloudFilesError(OSError):
 class LocalContentChanged(RuntimeError): pass
 
 
+def hash_blocks(blocks, destination=None):
+    size = 0
+    digest = hashlib.sha1()
+    for block in blocks:
+        if destination is not None: destination.write(block)
+        size += len(block)
+        digest.update(block)
+    return size, digest.hexdigest()
+
+
+class LocalFileBusy(OSError):
+    def __init__(self, path):
+        self.path = Path(path)
+        super().__init__(f'文件正在使用，释放后会自动重试：{self.path.name}')
+
+
+@contextlib.contextmanager
+def file_access(path):
+    try:
+        yield
+    except OSError as error:
+        # Sharing violation, locked byte range or Cloud Files reporting a file in use.
+        if (getattr(error, 'winerror', None) in (32, 33, 391)
+                or getattr(error, 'hresult', None) in (0x80070020, 0x80070021, 0x80070187)):
+            if error.filename and Path(error.filename) != Path(path): raise
+            raise LocalFileBusy(path) from error
+        raise
+
+
 def check(result, name):
     if result < 0: raise CloudFilesError(name, result)
 
@@ -336,9 +365,10 @@ class CloudFiles:
     @contextlib.contextmanager
     def handle(self, path, *, exclusive=False, delete=False, write=True):
         handle = PTR()
-        check(self.dll.CfOpenFileWithOplock(str(path), (2 if write else 0) | (1 if exclusive else 0) | (4 if delete else 0), c.byref(handle)), '打开云文件')
-        try: yield handle
-        finally: self.dll.CfCloseHandle(handle)
+        with file_access(path):
+            check(self.dll.CfOpenFileWithOplock(str(path), (2 if write else 0) | (1 if exclusive else 0) | (4 if delete else 0), c.byref(handle)), '打开云文件')
+            try: yield handle
+            finally: self.dll.CfCloseHandle(handle)
 
     def state(self, path):
         path = Path(path)
@@ -384,14 +414,14 @@ class CloudFiles:
     def adopt(self, relative, identity, *, synced=True, expected_usn=None):
         path = self.path(relative)
         buf = c.create_string_buffer(identity_bytes(identity))
-        with self.exclusive_content(path) as handle:
+        with self.exclusive_content(path, allow_readers=True) as handle:
             with contextlib.nullcontext(handle) as raw:
                 state = self.state(path)
                 if synced and identity.get('kind') == 'file':
                     if state and state['partial']: raise RuntimeError('未完整下载的文件不能标记上传完成。')
                     # Nonzero UpdateUsn is rejected by some Windows builds even
-                    # for unchanged files. Instead, hold a referenced exclusive
-                    # content handle and rehash it immediately before commit.
+                    # for unchanged files. Keep writers and renames excluded
+                    # from the hash through the identity commit.
                     if self.hash_handle(raw) != (identity['size'], identity['sha1']):
                         raise LocalContentChanged('文件在上传期间修改，保留未同步状态。')
                 elif expected_usn is not None and self.usn(relative) != expected_usn:
@@ -404,17 +434,32 @@ class CloudFiles:
                 return self.usn(relative)
 
     @contextlib.contextmanager
-    def exclusive_content(self, path):
-        # Held only for local hash/metadata commit, never for network transfers.
-        # Sharing violations defer the operation without touching the file.
-        # CfConvert/Update accept WRITE_DAC as an alternative to WRITE_DATA.
-        # Request existing metadata rights on readonly files; never clear the
-        # readonly flag or change the ACL. Share-none still excludes writers.
+    def stable_read(self, path):
+        # A writer may share read access while it is still editing. Deny writes
+        # and renames throughout a local comparison or staging copy.
+        with file_access(path):
+            handle = self.kernel.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x02200000, None)
+            if handle == c.c_void_p(-1).value: raise c.WinError(c.get_last_error())
+            try: yield self.content_blocks(handle)
+            finally: self.kernel.CloseHandle(handle)
+
+    @contextlib.contextmanager
+    def exclusive_content(self, path, *, allow_readers=False):
+        # CfConvert/Update can use existing WRITE_DAC rights even when a
+        # viewer only shares reads. Destructive operations still use share-none.
         access = 0x80040000 if placeholder_stat(path).st_file_attributes & 1 else 0xC0000000
-        handle = self.kernel.CreateFileW(str(path), access, 0, None, 3, 0x02000000, None)
-        if handle == c.c_void_p(-1).value: raise c.WinError(c.get_last_error())
-        try: yield handle
-        finally: self.kernel.CloseHandle(handle)
+        share = 1 if allow_readers else 0
+        with file_access(path):
+            handle = self.kernel.CreateFileW(str(path), access, share, None, 3, 0x02000000, None)
+            if handle == c.c_void_p(-1).value:
+                error = c.get_last_error()
+                if not (allow_readers and access == 0xC0000000 and error == 32): raise c.WinError(error)
+                handle = self.kernel.CreateFileW(str(path), 0x80040000, share, None, 3, 0x02000000, None)
+                if handle == c.c_void_p(-1).value:
+                    fallback_error = c.get_last_error()
+                    raise c.WinError(error if fallback_error == 5 else fallback_error)
+            try: yield handle
+            finally: self.kernel.CloseHandle(handle)
 
     @contextlib.contextmanager
     def metadata_handle(self, path):
@@ -431,9 +476,11 @@ class CloudFiles:
         finally: self.dll.CfReleaseProtectedHandle(handle)
 
     def hash_handle(self, handle):
+        return hash_blocks(self.content_blocks(handle))
+
+    def content_blocks(self, handle):
         size = I64()
         if not self.kernel.GetFileSizeEx(handle, c.byref(size)): raise c.WinError(c.get_last_error())
-        digest = hashlib.sha1()
         offset = 0
         buffer = c.create_string_buffer(1024 * 1024)
         while offset < size.value:
@@ -443,8 +490,8 @@ class CloudFiles:
                 if c.get_last_error() != 997: raise c.WinError(c.get_last_error())
                 if not self.kernel.GetOverlappedResult(handle, c.byref(overlapped), c.byref(count), 1): raise c.WinError(c.get_last_error())
             if count.value == 0: raise RuntimeError('内容核验遇到意外文件结尾。')
-            digest.update(buffer.raw[:count.value]); offset += count.value
-        return size.value, digest.hexdigest()
+            yield buffer.raw[:count.value]
+            offset += count.value
 
     def update_remote(self, relative, identity, expected_usn):
         path = self.path(relative)

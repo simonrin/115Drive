@@ -57,6 +57,7 @@ namespace TwoDrive {
    switch(state) {
     case "idle": case "ready": return "#227150";
     case "error": case "retrying": return "#A53841";
+    case "waiting_file": return "#866018";
     case "checking": case "syncing": case "uploading": case "downloading": return ThemeColor;
     default: return "#536B80";
    }
@@ -69,6 +70,7 @@ namespace TwoDrive {
     case "paused": return "已暂停";
     case "error": return "需要处理";
     case "retrying": return "等待重试";
+    case "waiting_file": return "等待文件释放";
     case "checking": return "核对中";
     case "uploading": return "上传中";
     case "downloading": return "下载中";
@@ -119,7 +121,8 @@ namespace TwoDrive {
    RowPart<System.Windows.Shapes.Ellipse>(row,"StateDot").Fill=label.Foreground;
    RowPart<StackPanel>(row,"RowState").ToolTip=String.IsNullOrEmpty(message)?label.Text:message;
    var reason=RowPart<TextBlock>(row,"RowIssue");reason.Text=message;
-   reason.Visibility=issue&&!String.IsNullOrEmpty(message)?Visibility.Visible:Visibility.Collapsed;
+   reason.Foreground=Brush(state=="waiting_file"?TaskStateColor(state):"#9B333E");
+   reason.Visibility=(issue||state=="waiting_file")&&!String.IsNullOrEmpty(message)?Visibility.Visible:Visibility.Collapsed;
    var open=RowPart<Button>(row,"OpenTask");open.ToolTip="打开文件夹 · "+local;
    var policy=RowPart<Button>(row,"RowPolicy");policy.Content=Text(task,"policy")=="always_keep"?"始终保留":"仅联机";
    var more=RowPart<Button>(row,"MoreTask");
@@ -269,6 +272,13 @@ namespace TwoDrive {
    var last=(Border)SF<StackPanel>("TaskCards").Children[5];
    if(last.TranslatePoint(new Point(0,last.ActualHeight),scroll).Y>scroll.ActualHeight+1)throw new Exception("Default overview does not show all six folders");
    CaptureSettings("settings-six-folders.png");passed.Add("six_folders_visible_and_open_menu_survives_refresh");
+   var waitingRow=(Border)SF<StackPanel>("TaskCards").Children[4];
+   overview[4]["status"]=new Dictionary<string,object>{{"state","waiting_file"},{"message","考公/公告.xls 正在使用，释放后会自动同步。"}};
+   RenderTaskRow(waitingRow,overview[4],false);
+   var waitingReason=RowPart<TextBlock>(waitingRow,"RowIssue");
+   if(!Equals(waitingRow.Tag,false)||RowPart<TextBlock>(waitingRow,"StateText").Text!="等待文件释放"||
+      waitingReason.Visibility!=Visibility.Visible||!waitingReason.Text.Contains("公告.xls"))throw new Exception("File wait or filename missing from task row");
+   passed.Add("file_wait_shows_name_without_error");
    settingsLegacyEnabled=true;
    SF<Border>("AddTaskPanel").Visibility=Visibility.Collapsed;SF<Border>("EditTaskPanel").Visibility=Visibility.Collapsed;
   }

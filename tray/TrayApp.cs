@@ -160,6 +160,7 @@ namespace TwoDrive {
    else if(mode=="relocating") {title="正在更改同步文件夹";icon="paused";}
    else if(mode=="checking") {title="正在检查文件变化";detail="正在核对本地与网盘目录，传输开始后会显示进度。";}
    else if(mode=="syncing") {title="正在同步文件";}
+   else if(mode=="waiting_file") {title="等待文件释放";icon="paused";}
    else if(mode=="paused") {title="同步已暂停";icon="paused";detail="点击恢复后校验已保存分片，继续传输剩余部分。";}
    else if(mode=="stopping") {title="正在暂停同步";detail="正在停止当前传输并保留续传分片。";}
    if(problem) {title="同步遇到问题";detail=Text(model,"message");icon="error";}
@@ -263,7 +264,7 @@ namespace TwoDrive {
   string TaskProgressTitle(Dictionary<string,object> row) {
    string phase=Text(row,"phase"),label=phase=="deleting"?"正在同步删除":phase=="renaming"?"正在同步改名":
     phase=="uploading"?"正在上传":phase=="downloading"?"正在下载":phase=="verifying"?"正在核验":
-    phase=="waiting_network"?"正在等待网络":phase=="waiting_rate"?"正在等待请求额度":phase=="queued"?"等待检查":
+    phase=="waiting_file"?"等待文件释放":phase=="waiting_network"?"正在等待网络":phase=="waiting_rate"?"正在等待请求额度":phase=="queued"?"等待检查":
     phase=="preparing"?"正在连接":phase=="resuming"?"正在续传":"正在检查";
    string task=Text(row,"task_name"),result=(String.IsNullOrEmpty(task)?"":task+" · ")+label;
    if(Number(row,"total")>0)result+=" "+Number(row,"completed").ToString("0")+"/"+Number(row,"total").ToString("0");
@@ -535,6 +536,12 @@ namespace TwoDrive {
     Render(taskModel,taskProgress,null);
     if(!Label("StatusTitle").Text.Contains("正在等待网络") || !Label("StatusDetail").Text.Contains("等待云端响应"))throw new Exception("Task wait reason missing");
     passed.Add("task_network_wait_is_distinct_from_scanning");
+    var waitingTask=new Dictionary<string,object>{{"phase","waiting_file"},{"task_name","文件"},{"name","考公/公告.xls"}};
+    Render(new Dictionary<string,object>{{"state","waiting_file"},{"task_mode",true},{"active_tasks",1}},
+           new Dictionary<string,object>{{"active",new object[]{waitingTask}}},null);
+    if(Label("StatusTitle").Text!="等待文件释放" || !Label("StatusDetail").Text.Contains("公告.xls") || statusSpinning)
+     throw new Exception("Waiting for an open file incorrectly appears as a transfer or failure");
+    passed.Add("tray_waits_for_file_without_transfer");
     taskOperation["phase"]="uploading";taskOperation.Remove("total");taskOperation.Remove("completed");taskOperation["size"]=100;taskOperation["bytes"]=75;
     Render(taskModel,taskProgress,null);
     if(Label("StatusTitle").Text.Contains("75%"))throw new Exception("Unconfirmed task bytes shown as confirmed");

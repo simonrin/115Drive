@@ -6,11 +6,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import threading
 import time
 import uuid
-from cloud_files import CloudFiles, LocalContentChanged
+from cloud_files import CloudFiles, LocalContentChanged, LocalFileBusy, file_access, hash_blocks
 from runtime_json import atomic_write_json, write_snapshot
 from sync_tasks import effective_policy, relative_path, placeholder_stat
 from task_backend import sha1, content, version, RemoteChanged, ConcurrentChange
@@ -59,6 +58,8 @@ class TaskEngine:
         self._journal_checked_at = 0
         self._last_local = None
         self._last_remote = None
+        self.waiting_files = set()
+        self._next_file_probe = 0
         self.metrics = dict(state_writes=0, inventory_scans=0, remote_scans=0, cycles=0)
         if hasattr(self.backend, 'bind'): self.backend.bind(self.directory)
         self.native = native_factory(self.root, task['id'], self.fetch, event=self.event)
@@ -129,6 +130,14 @@ class TaskEngine:
 
     def local_changed(self):
         if self.monitor is None: return False
+        try:
+            return self._local_changed()
+        except LocalFileBusy as error:
+            self.waiting_files.add(error.path.relative_to(self.root).as_posix())
+            self.report_waiting()
+            return True
+
+    def _local_changed(self):
         current = self.monitor.poll()
         if self.local_index is not None and self.local_index.available:
             self.local_index.observe(current)
@@ -137,7 +146,46 @@ class TaskEngine:
             current = self.monitor.current = result.snapshot
             self.metrics['local_recovery'] = dict(mode=result.mode, journal_available=self.local_index.available)
             self._journal_checked_at = time.monotonic()
-        return current != self._last_local
+        if current != self._last_local: return True
+        if self.waiting_files and time.monotonic() >= self._next_file_probe:
+            self._next_file_probe = time.monotonic() + 5
+            for path in self.waiting_files:
+                try:
+                    with self.stable_read(path): pass
+                except LocalFileBusy: continue
+                except FileNotFoundError: pass  # Reconcile a rename or deletion.
+                return True
+        return False
+
+    @contextlib.contextmanager
+    def stable_read(self, path):
+        source = self.native.path(path)
+        guard = getattr(self.native, 'stable_read', None)
+        if guard:
+            with guard(source) as blocks: yield blocks
+        else:
+            with source.open('rb') as reader:
+                yield iter(lambda: reader.read(1024 * 1024), b'')
+
+    @contextlib.contextmanager
+    def defer_busy(self, path):
+        was_waiting = path in self.waiting_files
+        self.waiting_files.discard(path)
+        completed = False
+        try:
+            yield
+            completed = not self.more_work
+        except LocalFileBusy:
+            self.waiting_files.add(path)
+        finally:
+            # An interrupted or replanned check hasn't established readiness.
+            if was_waiting and not completed: self.waiting_files.add(path)
+
+    def report_waiting(self, **fields):
+        path = min(self.waiting_files, key=str.casefold)
+        count = len(self.waiting_files)
+        message = f'{path} 正在使用，释放后会自动同步。' if count == 1 else f'{path} 等 {count} 个文件正在使用，释放后会自动同步。'
+        self.status('waiting_file', message, file=path, waiting_count=count, **fields)
 
     def start(self, registrar=None):
         # Validate the authoritative backend before creating/registering a root.
@@ -293,16 +341,17 @@ class TaskEngine:
         if internal(rel) or rel == self.health_name:
             raise RuntimeError('本地文件使用了同步保留名称，请先改名。')
         path = self.native.path(rel)
-        try: st = placeholder_stat(path)
-        except FileNotFoundError: return None
-        state = self.native.state(path)
-        if state and state['identity'].get('task') != self.task['id']:
-            raise RuntimeError('文件属于其他同步任务。')
-        if not state and getattr(st, 'st_file_attributes', 0) & 0x400:
-            raise RuntimeError('同步目录含非云文件重解析点。')
-        import stat
-        return dict(kind='dir' if stat.S_ISDIR(st.st_mode) else 'file', size=st.st_size,
-                    mtime=st.st_mtime_ns, state=state, usn=self.native.usn(rel))
+        with file_access(path):
+            try: st = placeholder_stat(path)
+            except FileNotFoundError: return None
+            state = self.native.state(path)
+            if state and state['identity'].get('task') != self.task['id']:
+                raise RuntimeError('文件属于其他同步任务。')
+            if not state and getattr(st, 'st_file_attributes', 0) & 0x400:
+                raise RuntimeError('同步目录含非云文件重解析点。')
+            import stat
+            return dict(kind='dir' if stat.S_ISDIR(st.st_mode) else 'file', size=st.st_size,
+                        mtime=st.st_mtime_ns, state=state, usn=self.native.usn(rel))
 
     def refresh_inventory(self, previous, paths):
         result = dict(previous)
@@ -345,10 +394,11 @@ class TaskEngine:
                 return content(identity)
         if state and state['partial']:
             raise RuntimeError('文件含未同步的部分内容，暂不执行覆盖或释放。')
-        digest = sha1(self.native.path(path))
-        if self.native.usn(path) != item['usn']:
-            raise RuntimeError('文件正在修改，稍后重试。')
-        return ('file', item['size'], digest)
+        with self.stable_read(path) as blocks:
+            size, digest = hash_blocks(blocks)
+            if size != item['size'] or self.native.usn(path) != item['usn']:
+                raise LocalFileBusy(self.native.path(path))
+        return ('file', size, digest)
 
     def checkpoint(self, path, remote, *, applied_pin=None):
         old = self.state['items'].get(path, {})
@@ -366,15 +416,22 @@ class TaskEngine:
         # completion even if the user edits the file during a slow upload.
         if self.native.state(source) is None:
             self.native.adopt(path, dict(task=self.task['id'], path=path, kind='file', id='pending', size=source.stat().st_size), synced=False)
-        usn = self.native.usn(path)
         stage = self.directory/'uploads'/uuid.uuid4().hex
         stage.parent.mkdir(exist_ok=True)
-        shutil.copyfile(source, stage)
-        with stage.open('rb+') as durable: os.fsync(durable.fileno())
-        if self.native.usn(path) != usn:
-            stage.unlink(); raise RuntimeError('文件在上传准备时变化，保留修改后重试。')
-        self.state['pending'] = dict(kind='upload', path=path, expected=expected, usn=usn,
-                                    stage=stage.name, size=stage.stat().st_size, sha1=sha1(stage))
+        try:
+            with stage.open('xb') as durable:
+                with self.stable_read(path) as blocks:
+                    usn = self.native.usn(path)
+                    size, digest = hash_blocks(blocks, durable)
+                    if self.native.usn(path) != usn: raise LocalFileBusy(source)
+                durable.flush()
+                os.fsync(durable.fileno())
+            pending = dict(kind='upload', path=path, expected=expected, usn=usn,
+                           stage=stage.name, size=size, sha1=digest)
+        except BaseException:
+            stage.unlink(missing_ok=True)
+            raise
+        self.state['pending'] = pending
         self.save()
         self.fault('upload_intent')
         self.recover_pending()
@@ -418,6 +475,10 @@ class TaskEngine:
         if self.native.path(path).exists():
             try:
                 self.native.adopt(path, self.identity(path, remote), expected_usn=pending['usn'])
+            except LocalFileBusy:
+                # The cloud receipt is already verified. Leave the local file
+                # dirty and compare it with this checkpoint after the editor releases it.
+                self.waiting_files.add(path)
             except LocalContentChanged as error:
                 # A new local edit must stay dirty; the uploaded version is still
                 # the new remote baseline, so the next cycle uploads that edit.
@@ -439,7 +500,12 @@ class TaskEngine:
         self.state.setdefault('conflicts', {})[relative] = dict(source=path, created_at=time.time())
         self.save()
         # Windows rename fails if the destination already exists.
-        source.rename(destination)
+        try:
+            with file_access(source): source.rename(destination)
+        except LocalFileBusy:
+            del self.state['conflicts'][relative]
+            self.save()
+            raise
         self.fault('conflict_renamed')
         return relative
 
@@ -528,6 +594,15 @@ class TaskEngine:
         return self.cycle(batch=batch)
 
     def cycle(self, *, batch=None):
+        try:
+            return self._cycle(batch=batch)
+        except LocalFileBusy as error:
+            # A journaled move must finish before another operation takes its slot.
+            self.waiting_files.add(error.path.relative_to(self.root).as_posix())
+            self.report_waiting()
+            return False
+
+    def _cycle(self, *, batch=None):
         if self.cancel.is_set(): raise InterruptedError()
         started = time.monotonic()
         self.more_work = False
@@ -560,6 +635,7 @@ class TaskEngine:
             # immediate user deletion may therefore equal that old absence.
             # Existing baselines missing on either side always need resolution.
             dirty.update(p for p in base if p not in remote or p not in local)
+        dirty.update(self.waiting_files)
         # Newly created/edited local files precede a bulk deletion backlog.
         names = sorted(dirty, key=lambda p: (p.count('/'), 0 if p in local and (previous_local is None or local.get(p) != previous_local.get(p)) else 1, p.casefold()))
         processed = set()
@@ -579,77 +655,80 @@ class TaskEngine:
                     return True
             processed.add(path)
             if self.cancel.is_set(): raise InterruptedError()
-            r, l = remote.get(path), self.inventory_entry(path)
-            if l is None: local.pop(path, None)
-            else: local[path] = l
-            b = base.get(path, {}).get('remote')
-            kinds = {x['kind'] for x in (r, l, b) if x}
-            if len(kinds) > 1: raise RuntimeError('同一路径的文件与文件夹发生冲突，请先处理。')
-            if kinds == {'dir'}:
-                if r and l:
-                    if l['state'] is None: self.native.adopt(path, self.identity(path, r))
-                    self.checkpoint(path, r)
-                elif r and not b:
-                    self.native.create(path, self.identity(path, r), directory=True)
-                    self.checkpoint(path, r)
-                elif l and not b:
-                    created = self.backend.mkdir(path)
-                    self.native.adopt(path, self.identity(path, created))
-                    self.checkpoint(path, created)
-                else: deferred_dirs.append((path, r, l, b))
-                continue
-            lc, rc, bc = self.local_content(path, l), content(r), content(b)
-            if l and r:
-                if lc == rc:
-                    if l['state'] is None:
-                        l['usn'] = self.native.adopt(path, self.identity(path, r), synced=False, expected_usn=l['usn'])
-                    if not l['state'] or not l['state']['insync'] or l['state']['identity'] != self.identity(path, r):
-                        if l['state'] and l['state']['partial'] and l['state']['insync']:
-                            self.native.reidentify(path, self.identity(path, r))
-                        else:
-                            self.native.adopt(path, self.identity(path, r), expected_usn=l['usn'])
-                    self.checkpoint(path, r)
-                elif b and lc == bc:
-                    # An already synchronized local file can be invalidated only
-                    # under an exclusive oplock and exact NTFS version check.
-                    self.refresh_remote(path, r, l)
-                elif b and rc == bc:
-                    self.upload(path, r)
+            with self.defer_busy(path):
+                r, l = remote.get(path), self.inventory_entry(path)
+                if l is None: local.pop(path, None)
+                else: local[path] = l
+                b = base.get(path, {}).get('remote')
+                kinds = {x['kind'] for x in (r, l, b) if x}
+                if len(kinds) > 1: raise RuntimeError('同一路径的文件与文件夹发生冲突，请先处理。')
+                if kinds == {'dir'}:
+                    if r and l:
+                        if l['state'] is None: self.native.adopt(path, self.identity(path, r))
+                        self.checkpoint(path, r)
+                    elif r and not b:
+                        self.native.create(path, self.identity(path, r), directory=True)
+                        self.checkpoint(path, r)
+                    elif l and not b:
+                        created = self.backend.mkdir(path)
+                        self.native.adopt(path, self.identity(path, created))
+                        self.checkpoint(path, created)
+                    else: deferred_dirs.append((path, r, l, b))
+                    continue
+                lc, rc, bc = self.local_content(path, l), content(r), content(b)
+                if l and r:
+                    if lc == rc:
+                        if l['state'] is None:
+                            l['usn'] = self.native.adopt(path, self.identity(path, r), synced=False, expected_usn=l['usn'])
+                        if not l['state'] or not l['state']['insync'] or l['state']['identity'] != self.identity(path, r):
+                            if l['state'] and l['state']['partial'] and l['state']['insync']:
+                                self.native.reidentify(path, self.identity(path, r))
+                            else:
+                                self.native.adopt(path, self.identity(path, r), expected_usn=l['usn'])
+                        self.checkpoint(path, r)
+                    elif b and lc == bc:
+                        # An already synchronized local file can be invalidated only
+                        # under an exclusive oplock and exact NTFS version check.
+                        self.refresh_remote(path, r, l)
+                    elif b and rc == bc:
+                        self.upload(path, r)
+                    else:
+                        self.conflict(path)
+                        self.native.create(path, self.identity(path, r))
+                        self.fault('placeholder_created')
+                        self.checkpoint(path, r)
+                elif r:
+                    if b and version(r) == version(b):
+                        self.deleting(path)
+                        self.backend.delete(path, r)
+                        self.state['items'].pop(path, None); self.save()
+                        self.deleted(path, r)
+                    else:
+                        self.native.create(path, self.identity(path, r))
+                        self.fault('placeholder_created')
+                        self.checkpoint(path, r)
+                elif l:
+                    if b and lc == bc:
+                        self.deleting(path)
+                        self.backend.expect(path, None)
+                        self._check_backend()
+                        self.native.remove(path, l['usn'])
+                        self.fault('local_deleted')
+                        self.state['items'].pop(path, None); self.save()
+                        self.deleted(path, b)
+                    else: self.upload(path, None)
                 else:
-                    self.conflict(path)
-                    self.native.create(path, self.identity(path, r))
-                    self.fault('placeholder_created')
-                    self.checkpoint(path, r)
-            elif r:
-                if b and version(r) == version(b):
-                    self.deleting(path)
-                    self.backend.delete(path, r)
                     self.state['items'].pop(path, None); self.save()
-                    self.deleted(path, r)
-                else:
-                    self.native.create(path, self.identity(path, r))
-                    self.fault('placeholder_created')
-                    self.checkpoint(path, r)
-            elif l:
-                if b and lc == bc:
-                    self.deleting(path)
+        for path, r, l, b in reversed(deferred_dirs):
+            if any(p.startswith(path + '/') for p in self.waiting_files): continue
+            with self.defer_busy(path):
+                if r and not l:
+                    self.backend.delete(path, r)  # Refuses nonempty directories.
+                elif l and not r:
                     self.backend.expect(path, None)
                     self._check_backend()
-                    self.native.remove(path, l['usn'])
-                    self.fault('local_deleted')
-                    self.state['items'].pop(path, None); self.save()
-                    self.deleted(path, b)
-                else: self.upload(path, None)
-            else:
+                    self.native.remove(path, self.native.usn(path))  # Also refuses nonempty directories.
                 self.state['items'].pop(path, None); self.save()
-        for path, r, l, b in reversed(deferred_dirs):
-            if r and not l:
-                self.backend.delete(path, r)  # Refuses nonempty directories.
-            elif l and not r:
-                self.backend.expect(path, None)
-                self._check_backend()
-                self.native.remove(path, self.native.usn(path))  # Also refuses nonempty directories.
-            self.state['items'].pop(path, None); self.save()
         self.apply_policies(paths=dirty)
         self.metrics['reconciled_items'] = self.metrics.get('reconciled_items', 0)+len(names)
         self._last_remote, self._last_local = copy.deepcopy(remote), copy.deepcopy(local)
@@ -659,7 +738,11 @@ class TaskEngine:
         if self.state_store is not None:
             self.state_store.export()
             self.metrics['state_store'] = dict(self.state_store.metrics)
-        self.status('idle', '本轮文件核对完成', files=len(self.state['items']), last_check_at=time.time(), metrics=dict(self.metrics))
+        fields = dict(files=len(self.state['items']), last_check_at=time.time(), metrics=dict(self.metrics))
+        if self.waiting_files:
+            self.report_waiting(**fields)
+        else:
+            self.status('idle', '本轮文件核对完成', **fields)
         return changed
 
     def deleting(self, path):
@@ -686,48 +769,50 @@ class TaskEngine:
                     eligible.add(path)
         for path, row in sorted(self.state['items'].items(), key=lambda pair: pair[0].count('/')):
             if eligible is not None and path not in eligible: continue
-            if not self.native.path(path).exists(): continue
-            state = self.native.state(self.native.path(path))
-            if not state: continue
-            # Native shell pin changes become persistent per-file exceptions.
-            applied = row.get('applied_pin')
-            if applied is not None and state['pin'] != applied and state['pin'] in (1, 2):
-                policy = 'always_keep' if state['pin'] == 1 else 'online_only'
-                if self.policy_writer:
-                    self.task = self.policy_writer(path, policy)
-                else:
-                    self.task['overrides'][path] = policy
-            desired = effective_policy(self.task, path)
-            if path in self.state.get('conflicts', {}):
-                # Conflict copies stay offline until the user explicitly asks
-                # to release this specific copy through the shell or settings.
-                if self.task.get('overrides', {}).get(path) == 'online_only':
-                    del self.state['conflicts'][path]
-                else: desired = 'always_keep'
-            pin = 1 if desired == 'always_keep' else 0
-            # Persist intent before native metadata changes, so a restart cannot
-            # mistake an internally applied pin for a manual shell override.
-            if row.get('applied_pin') != pin:
-                row['applied_pin'] = pin
-                self.save()
-            if state['pin'] != pin: self.native.pin(path, pin)
-            if row['remote']['kind'] != 'file': continue
-            if pin == 1:
-                if state['partial']:
-                    with self.access_lock: self.background_hydrations.add(path)
-                    try: self.native.hydrate(path)
-                    finally:
-                        with self.access_lock: self.background_hydrations.discard(path)
-                continue
-            with self.access_lock:
-                row['last_access'] = max(row.get('last_access', now), self.access.get(path, 0))
-                opened = self.open_counts.get(path, 0)
-            manual_release = state['pin'] == 2
-            expired = now - row['last_access'] >= self.task['cache_hours'] * 3600
-            if not opened and not state['partial'] and state['insync'] and not state['modified'] and (manual_release or expired):
-                self.backend.expect(path, row['remote'])
-                self._check_backend()
-                self.native.dehydrate(path)
-                self.fault('dehydrated')
+            if path in self.waiting_files: continue
+            with self.defer_busy(path):
+                if not self.native.path(path).exists(): continue
+                state = self.native.state(self.native.path(path))
+                if not state: continue
+                # Native shell pin changes become persistent per-file exceptions.
+                applied = row.get('applied_pin')
+                if applied is not None and state['pin'] != applied and state['pin'] in (1, 2):
+                    policy = 'always_keep' if state['pin'] == 1 else 'online_only'
+                    if self.policy_writer:
+                        self.task = self.policy_writer(path, policy)
+                    else:
+                        self.task['overrides'][path] = policy
+                desired = effective_policy(self.task, path)
+                if path in self.state.get('conflicts', {}):
+                    # Conflict copies stay offline until the user explicitly asks
+                    # to release this specific copy through the shell or settings.
+                    if self.task.get('overrides', {}).get(path) == 'online_only':
+                        del self.state['conflicts'][path]
+                    else: desired = 'always_keep'
+                pin = 1 if desired == 'always_keep' else 0
+                # Persist intent before native metadata changes, so a restart cannot
+                # mistake an internally applied pin for a manual shell override.
+                if row.get('applied_pin') != pin:
+                    row['applied_pin'] = pin
+                    self.save()
+                if state['pin'] != pin: self.native.pin(path, pin)
+                if row['remote']['kind'] != 'file': continue
+                if pin == 1:
+                    if state['partial']:
+                        with self.access_lock: self.background_hydrations.add(path)
+                        try: self.native.hydrate(path)
+                        finally:
+                            with self.access_lock: self.background_hydrations.discard(path)
+                    continue
+                with self.access_lock:
+                    row['last_access'] = max(row.get('last_access', now), self.access.get(path, 0))
+                    opened = self.open_counts.get(path, 0)
+                manual_release = state['pin'] == 2
+                expired = now - row['last_access'] >= self.task['cache_hours'] * 3600
+                if not opened and not state['partial'] and state['insync'] and not state['modified'] and (manual_release or expired):
+                    self.backend.expect(path, row['remote'])
+                    self._check_backend()
+                    self.native.dehydrate(path)
+                    self.fault('dehydrated')
         self.save()
         self._policy_key = key

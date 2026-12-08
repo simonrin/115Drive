@@ -42,7 +42,7 @@ def task_progress(task, status):
     phase = {'uploading':'uploading', 'downloading':'downloading', 'checking':'scanning'}.get(status.get('state'), status.get('state', 'queued'))
     raw = status.get('progress')
     raw = raw if isinstance(raw, dict) else {}
-    phases = {'scanning', 'queued', 'waiting_network', 'waiting_rate', 'deleting',
+    phases = {'scanning', 'queued', 'waiting_network', 'waiting_rate', 'waiting_file', 'deleting',
               'uploading', 'downloading', 'verifying', 'resuming', 'renaming', 'preparing', 'idle', 'paused', 'error'}
     if raw.get('phase') in phases: phase = raw['phase']
     if phase not in phases: phase = 'preparing'
@@ -242,7 +242,7 @@ class TaskManager:
             activity.extend(task_activity(task, events))
         active_displays = [row for row in displays if row['state'] not in ('idle','paused','error')]
         priority = {'uploading':0, 'downloading':0, 'deleting':1, 'renaming':1, 'verifying':1,
-                    'waiting_network':2, 'waiting_rate':2, 'queued':3, 'scanning':4, 'preparing':5}
+                    'waiting_network':2, 'waiting_rate':2, 'queued':3, 'scanning':4, 'preparing':5, 'waiting_file':6}
         active_displays.sort(key=lambda row:(priority.get(row['phase'],3), row['task_name'], row['task_id']))
         progress=dict(task_mode=True, active=active_displays, tasks=displays)
         unique = {(row['task_id'],row['id']):row for row in activity}
@@ -254,10 +254,13 @@ class TaskManager:
         errors=[task['name'] for task,status in states if status.get('state')=='error']
         transfers=sum(row['state'] in ('uploading','downloading') for row in active_displays)
         operations=sum(row['phase'] in ('deleting','renaming','verifying') and row['state'] not in ('uploading','downloading') for row in active_displays)
-        checking=len(active_displays)-transfers-operations
-        state=('stopping' if alive else 'paused') if not active else 'error' if errors else 'syncing' if transfers or operations else 'checking' if checking else 'idle'
+        waiting=sum(max(1, int(_number(status.get('waiting_count', 1))))
+                    for _,status in states if status.get('state')=='waiting_file')
+        checking=len(active_displays)-transfers-operations-sum(row['state']=='waiting_file' for row in active_displays)
+        state=('stopping' if alive else 'paused') if not active else 'error' if errors else 'syncing' if transfers or operations else 'checking' if checking else 'waiting_file' if waiting else 'idle'
         message=(f'{len(tasks)} 个任务已暂停' if state=='paused' else '正在等待各任务停止' if state=='stopping' else
                  '需要处理：'+'、'.join(errors) if errors else f'{len(active)} 个任务已核对完成' if state=='idle' else
+                 f'{waiting} 个文件正在使用，释放后会自动同步。' if state=='waiting_file' else
                  f'{len(active)} 个任务运行中 · {checking} 个检查 · {transfers} 个传输'+(f' · {operations} 个变更处理' if operations else ''))
         checked=max((_timestamp(status.get('last_check_at',0)) for _,status in states),default=0)
         for task,status in states:

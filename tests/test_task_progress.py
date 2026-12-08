@@ -74,6 +74,19 @@ class TaskProgressTests(unittest.TestCase):
         self.manager.publish_summary({self.b['id']:self.b})
         self.assertEqual([x['id'] for x in self.read('tasks-activity.json')],['second'])
 
+    def test_waiting_file_names_remain_visible_while_another_task_transfers(self):
+        self.status(self.a, dict(state='waiting_file', file='考公/公告.xls', waiting_count=2))
+        self.status(self.b, dict(state='idle'))
+        self.manager.publish_summary(self.tasks)
+        summary = self.read('tasks-status.json')
+        self.assertEqual(summary['state'], 'waiting_file')
+        self.assertIn('2 个文件', summary['message'])
+        self.assertEqual(self.read('tasks-progress.json')['active'][0]['name'], '考公/公告.xls')
+        self.status(self.b, dict(state='uploading', file='附件.txt'))
+        self.manager.publish_summary(self.tasks)
+        self.assertEqual(self.read('tasks-status.json')['state'], 'syncing')
+        self.assertEqual([p['phase'] for p in self.read('tasks-progress.json')['active']], ['uploading', 'waiting_file'])
+
     def test_paused_and_not_running_tasks_do_not_publish_stale_operation(self):
         self.status(self.a,dict(state='uploading',progress=dict(phase='uploading',name='a.txt')))
         self.a['paused']=True

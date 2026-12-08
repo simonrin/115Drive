@@ -13,6 +13,8 @@ from tests.test_local_change_index import World
 class LocalIndexIntegrationTests(unittest.TestCase):
     def engine(self,index):
         engine=object.__new__(TaskEngine)
+        engine.waiting_files = set()
+        engine._next_file_probe = 0
         engine.local_index=index;engine._index_attempted=False;engine._journal_checked_at=0
         engine.metrics={};engine._last_local={'same':dict(kind='file',size=1)}
         engine.inventory=Mock(return_value={'full':dict(kind='file',size=2)})
