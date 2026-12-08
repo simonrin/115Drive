@@ -4,9 +4,14 @@ Windows 上的 115 网盘双向同步工具，提供原生托盘、同步进度�
 
 > 社区项目，非 115 官方客户端。使用普通网盘会话连接；接口可能变化，失效时需重新扫码。
 
-**当前版本：1.0.2 · Windows 10/11 x64**
+**当前版本：1.0.3 · Windows 10/11 x64**
 
 设置页可为同一账号的独立目录配置“始终保留”或“仅联机”；原有 bisync 任务保持兼容。新增任务采用 Windows 原生文件随选，默认保留云端被替换或删除的历史版本并占用空间。也可显式选择回收站策略，见下方“云端历史保留”。使用方法见 [多任务与文件随选](docs/multi-task-files-on-demand.md)，大文件、强杀恢复和跨客户端并发的实测范围见 [专项验收](docs/files-on-demand-acceptance.md)。
+
+## 1.0.3 更新
+
+- Excel 等程序锁定文件时，同目录的其他文件继续同步。设置页和托盘会显示“等待文件释放”和文件名。
+- 文件释放后自动核对最新内容。上传已经完成时，恢复核对会沿用云端已确认的版本。[1.0.3 发布说明](docs/releases/v1.0.3.md)
 
 ## 1.0.2 更新
 
@@ -179,10 +184,10 @@ powershell -ExecutionPolicy Bypass -File packaging/build-release.ps1
 
 安装包未进行代码签名；发布前可使用自己的代码签名证书签名。当前机器验证不等于已在所有 Windows 版本上验证。
 
-下载后可运行 `Get-FileHash .\115Drive-Setup-1.0.2-x64.exe -Algorithm SHA256`，
+下载后可运行 `Get-FileHash .\115Drive-Setup-1.0.3-x64.exe -Algorithm SHA256`，
 与同一 Release 的校验清单对比。首次安装可选择空目录；升级请选择原安装版或便携版程序目录，点击“升级并打开”。无需重新扫码或重建任务，原先暂停的任务仍保持暂停。源码工作目录不适用安装包覆盖。详情见 [覆盖升级说明](docs/releases/v1.0.md)。
 
-发布者可直接使用 [GitHub 发布步骤](docs/PUBLISHING.md) 和 [v1.0.2 发布说明](docs/releases/v1.0.2.md)。
+发布者可直接使用 [GitHub 发布步骤](docs/PUBLISHING.md) 和 [v1.0.3 发布说明](docs/releases/v1.0.3.md)。
 源码贡献见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 本项目代码使用 MIT 许可证；第三方组件保留原许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
